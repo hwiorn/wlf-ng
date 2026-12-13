@@ -419,8 +419,14 @@ If SELECT is non-nil, also select that window.  Shows SLOT first if hidden."
         (select-window win))
       win)))
 
+(defun wlf-ng--assert-slot (wm slot)
+  "Signal a `user-error' if SLOT is not defined in WM."
+  (unless (wlf-ng-slot-defined-p wm slot)
+    (user-error "wlf-ng: slot `%s' is not defined in the current layout" slot)))
+
 (defun wlf-ng-select (wm slot)
   "Select the window for SLOT in WM, showing it first if hidden."
+  (wlf-ng--assert-slot wm slot)
   (unless (wlf-ng-slot-live-p wm slot)
     (wlf-ng-show wm slot))
   (when-let* ((win (wlf-ng-get-window wm slot)))
@@ -429,6 +435,7 @@ If SELECT is non-nil, also select that window.  Shows SLOT first if hidden."
 (defun wlf-ng-hide (wm slot)
   "Hide SLOT in WM while preserving its last buffer.
 Refuses to hide the last remaining window so layout state stays consistent."
+  (wlf-ng--assert-slot wm slot)
   (let ((wins (window-list (wlf-ng--live-frame wm) 'no-minibuf))
         (win (wlf-ng-get-window wm slot)))
     (when (and win (> (length wins) 1))
@@ -440,6 +447,7 @@ Refuses to hide the last remaining window so layout state stays consistent."
 
 (defun wlf-ng-show (wm slot)
   "Show a hidden SLOT in WM and restore its buffer."
+  (wlf-ng--assert-slot wm slot)
   (wlf-ng--snapshot-live-buffers wm)
   (setf (wlf-ng-wm-hidden-slots wm)
         (delq slot (wlf-ng-wm-hidden-slots wm)))
@@ -447,6 +455,7 @@ Refuses to hide the last remaining window so layout state stays consistent."
 
 (defun wlf-ng-toggle (wm slot)
   "Toggle visibility of SLOT in WM."
+  (wlf-ng--assert-slot wm slot)
   (if (wlf-ng-slot-live-p wm slot)
       (wlf-ng-hide wm slot)
     (wlf-ng-show wm slot)))
