@@ -50,9 +50,10 @@
 (require 'cl-lib)
 (require 'subr-x)
 
-;; Preserve `wlf-ng-slot' window parameters across `window-state-get/put'
-;; and `tab-bar' workspace switches.
+;; Preserve `wlf-ng-slot' and `wlf-ng-wm-id' window parameters across
+;; `window-state-get/put' and `tab-bar' workspace switches.
 (add-to-list 'window-persistent-parameters '(wlf-ng-slot . writable))
+(add-to-list 'window-persistent-parameters '(wlf-ng-wm-id . writable))
 
 (defgroup wlf-ng nil
   "Modern declarative window-layout engine."
@@ -66,6 +67,7 @@
 
 (cl-defstruct (wlf-ng-wm (:constructor wlf-ng-wm--create))
   "Window manager state for a single declarative layout instance."
+  id
   recipe
   slots
   hidden-slots
@@ -83,8 +85,11 @@
   on-open
   on-quit)
 
-(defvar wlf-ng--tab-wms (make-hash-table :test 'equal)
-  "Map `tab-bar' tab key or frame to its active `wlf-ng-wm'.")
+(defvar wlf-ng--wm-registry (make-hash-table :test 'eql)
+  "Map unique integer WM ID to its `wlf-ng-wm' instance.")
+
+(defvar wlf-ng--next-wm-id 0
+  "Monotonic counter for generating unique `wlf-ng-wm' IDs.")
 
 (defvar wlf-ng--apps (make-hash-table :test 'eq)
   "Registry of defined `wlf-ng-app' workspaces keyed by symbol.")
@@ -103,22 +108,39 @@
                                (funcall tab-bar-tabs-function))))
       (alist-get 'name current))))
 
-(defun wlf-ng--context-key (&optional frame)
-  "Return a key identifying the current tab (or FRAME) for WM lookup."
-  (let ((fr (or frame (selected-frame)))
-        (tab (wlf-ng--current-tab-name)))
-    (if tab
-        (cons fr tab)
-      fr)))
-
 (defun wlf-ng-current-wm (&optional frame)
-  "Return the active `wlf-ng-wm' for the current tab or FRAME, or nil."
-  (gethash (wlf-ng--context-key frame) wlf-ng--tab-wms))
+  "Return the active `wlf-ng-wm' for the live windows in FRAME, or nil.
+Resolution uses the `wlf-ng-wm-id' window parameter so separate `tab-bar'
+tabs stay strictly isolated even when tabs share the same name."
+  (let ((fr (or frame (selected-frame))))
+    (cl-some (lambda (win)
+               (when-let* ((id (window-parameter win 'wlf-ng-wm-id)))
+                 (gethash id wlf-ng--wm-registry)))
+             (window-list fr 'no-minibuf))))
 
-(defun wlf-ng--set-current-wm (wm &optional frame)
-  "Register WM as the active layout for the current tab or FRAME."
-  (puthash (wlf-ng--context-key frame) wm wlf-ng--tab-wms)
+(defun wlf-ng--register-wm (wm)
+  "Register WM in `wlf-ng--wm-registry' by its unique ID."
+  (puthash (wlf-ng-wm-id wm) wm wlf-ng--wm-registry)
   wm)
+
+(defun wlf-ng-slot-defined-p (wm slot)
+  "Return non-nil if SLOT is defined in WM's slots table or recipe."
+  (or (and (gethash slot (wlf-ng-wm-slots wm)) t)
+      (wlf-ng--recipe-has-slot-p (wlf-ng-wm-recipe wm) slot)))
+
+(defun wlf-ng--recipe-has-slot-p (node slot)
+  "Return non-nil if recipe NODE contains leaf SLOT."
+  (cond
+   ((null node) nil)
+   ((symbolp node) (eq node slot))
+   ((and (consp node) (keywordp (car node)))
+    (eq (plist-get node :name) slot))
+   ((and (consp node) (memq (car node) '(| -)))
+    (let* ((has-props (and (consp (cadr node)) (keywordp (caadr node))))
+           (children (if has-props (cddr node) (cdr node))))
+      (or (wlf-ng--recipe-has-slot-p (nth 0 children) slot)
+          (wlf-ng--recipe-has-slot-p (nth 1 children) slot))))
+   (t nil)))
 
 (defun wlf-ng--normalize-slots (slot-specs)
   "Convert SLOT-SPECS list into a hash table keyed by slot symbol."
@@ -214,6 +236,7 @@ Returns nil if the entire subtree is hidden."
            (buf (or (when (buffer-live-p saved-buf) saved-buf)
                     (wlf-ng--resolve-buffer spec))))
       (set-window-parameter win 'wlf-ng-slot slot)
+      (set-window-parameter win 'wlf-ng-wm-id (wlf-ng-wm-id wm))
       (when buf
         (set-window-buffer win buf)
         (puthash slot buf (wlf-ng-wm-last-buffers wm)))
@@ -274,7 +297,9 @@ Returns nil if the entire subtree is hidden."
 Returns a `wlf-ng-wm' instance registered for the current tab or frame."
   (let* ((slots (wlf-ng--normalize-slots slot-specs))
          (hidden nil)
+         (id (setq wlf-ng--next-wm-id (1+ wlf-ng--next-wm-id)))
          (wm (wlf-ng-wm--create
+              :id id
               :recipe recipe
               :slots slots
               :hidden-slots nil
@@ -287,8 +312,8 @@ Returns a `wlf-ng-wm' instance registered for the current tab or frame."
                  (push name hidden)))
              slots)
     (setf (wlf-ng-wm-hidden-slots wm) hidden)
+    (wlf-ng--register-wm wm)
     (wlf-ng--apply wm)
-    (wlf-ng--set-current-wm wm (selected-frame))
     wm))
 
 (defun wlf-ng-get-window (wm slot)
@@ -372,7 +397,8 @@ Uses `window-state-get' / `window-state-put' for lossless restore."
         (select-window win))
       (delete-other-windows)
       (when target
-        (set-window-parameter (selected-window) 'wlf-ng-slot target))))
+        (set-window-parameter (selected-window) 'wlf-ng-slot target))
+      (set-window-parameter (selected-window) 'wlf-ng-wm-id (wlf-ng-wm-id wm))))
   wm)
 
 (defun wlf-ng-reset-window-sizes (wm)
@@ -385,11 +411,27 @@ Uses `window-state-get' / `window-state-put' for lossless restore."
 ;;; `display-buffer-alist' Slot Routing
 
 ;;;###autoload
+(defun wlf-ng-make-display-rule (regexp slot)
+  "Build a `display-buffer-alist' entry routing REGEXP to SLOT.
+Uses a predicate condition so Emacs falls through cleanly to later
+`display-buffer-alist' rules on tabs where no active layout defines SLOT."
+  (list (lambda (buf _action)
+          (let ((name (if (bufferp buf) (buffer-name buf) buf)))
+            (and (stringp name)
+                 (string-match-p regexp name)
+                 (when-let* ((wm (wlf-ng-current-wm)))
+                   (wlf-ng-slot-defined-p wm slot)))))
+        '(wlf-ng-display-buffer-in-slot)
+        (cons 'wlf-ng-slot slot)))
+
+;;;###autoload
 (defun wlf-ng-display-buffer-in-slot (buffer alist)
   "Display BUFFER in the named slot specified by `(wlf-ng-slot . SLOT)' in ALIST.
-Intended for use as a `display-buffer-alist' action function."
+Intended for use as a `display-buffer-alist' action function.
+Returns nil if no active layout exists or SLOT is not defined in it."
   (when-let* ((slot (alist-get 'wlf-ng-slot alist))
-              (wm (wlf-ng-current-wm)))
+              (wm (wlf-ng-current-wm))
+              ((wlf-ng-slot-defined-p wm slot)))
     (unless (wlf-ng-slot-live-p wm slot)
       (wlf-ng-show wm slot))
     (when-let* ((win (wlf-ng-get-window wm slot)))
@@ -466,7 +508,8 @@ ON-QUIT is called with no arguments when closing the App."
       (funcall fn))
     (let ((tab-name (wlf-ng-app-tab-name app))
           (prev (gethash name wlf-ng--app-prev-tab)))
-      (remhash (wlf-ng--context-key) wlf-ng--tab-wms)
+      (when-let* ((wm (wlf-ng-current-wm)))
+        (remhash (wlf-ng-wm-id wm) wlf-ng--wm-registry))
       (when (and (equal (wlf-ng--current-tab-name) tab-name)
                  (fboundp 'tab-bar-close-tab))
         (let ((tabs (and (boundp 'tab-bar-tabs-function)
