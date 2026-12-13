@@ -316,9 +316,20 @@ Returns nil if the entire subtree is hidden."
                     :upper-max-size :lower-max-size)))
            (second-win (condition-case nil
                            (split-window win size (if horiz 'right 'below))
-                         (error (split-window win nil (if horiz 'right 'below))))))
-      (wlf-ng--build-node wm first-node win)
-      (wlf-ng--build-node wm second-node second-win)))
+                         (error
+                          (condition-case nil
+                              (split-window win nil (if horiz 'right 'below))
+                            (error nil))))))
+      (if (window-live-p second-win)
+          (progn
+            (wlf-ng--build-node wm first-node win)
+            (wlf-ng--build-node wm second-node second-win))
+        ;; Frame too small to split further: degrade gracefully to primary child
+        (wlf-ng--build-node wm
+                            (if (wlf-ng--node-contains-slot-p second-node 'main)
+                                second-node
+                              first-node)
+                            win))))
    (t
     (error "wlf-ng: invalid recipe node %S" node))))
 
@@ -653,9 +664,41 @@ When PERSIST is non-nil, also write saved layouts to `wlf-ng-layout-file'."
     (message "wlf-ng: saved layout `%s'" name)
     name))
 
+(defun wlf-ng--node-contains-slot-p (node slot)
+  "Return non-nil if recipe subtree NODE contains leaf SLOT."
+  (cond
+   ((null node) nil)
+   ((symbolp node) (eq node slot))
+   ((and (consp node) (keywordp (car node))) (eq (plist-get node :name) slot))
+   ((and (consp node) (memq (car node) '(| -)))
+    (let* ((has-props (and (consp (cadr node)) (keywordp (caadr node))))
+           (children (if has-props (cddr node) (cdr node))))
+      (or (wlf-ng--node-contains-slot-p (nth 0 children) slot)
+          (wlf-ng--node-contains-slot-p (nth 1 children) slot))))
+   (t nil)))
+
+(defun wlf-ng--clone-wm-for-frame (orig-wm frame)
+  "Create an independent clone of ORIG-WM with a fresh session-unique ID on FRAME."
+  (let* ((new-id (wlf-ng--make-wm-id))
+         (clone (wlf-ng-wm--create
+                 :id new-id
+                 :recipe (copy-tree (wlf-ng-wm-recipe orig-wm))
+                 :slots (copy-hash-table (wlf-ng-wm-slots orig-wm))
+                 :hidden-slots (copy-sequence (wlf-ng-wm-hidden-slots orig-wm))
+                 :last-buffers (copy-hash-table (wlf-ng-wm-last-buffers orig-wm))
+                 :last-views (when (wlf-ng-wm-last-views orig-wm)
+                               (copy-hash-table (wlf-ng-wm-last-views orig-wm)))
+                 :saved-maximize-state nil
+                 :maximized-slot nil
+                 :frame frame)))
+    (wlf-ng--register-wm clone)
+    clone))
+
 ;;;###autoload
 (defun wlf-ng-load-layout (name)
-  "Restore previously saved layout NAME into the current frame."
+  "Restore previously saved layout NAME into the current frame.
+Re-stamps restored windows with a fresh `wlf-ng-wm-id' so loading into
+another tab never aliases or mutates the original tab's WM."
   (interactive
    (list (completing-read "Load layout: "
                           (hash-table-keys wlf-ng--saved-layouts) nil t)))
@@ -665,11 +708,19 @@ When PERSIST is non-nil, also write saved layouts to `wlf-ng-layout-file'."
       (insert-file-contents wlf-ng-layout-file)
       (dolist (cell (read (current-buffer)))
         (puthash (car cell) (cdr cell) wlf-ng--saved-layouts))))
-  (let ((state (gethash name wlf-ng--saved-layouts)))
+  (let ((state (gethash name wlf-ng--saved-layouts))
+        (fr (selected-frame)))
     (unless state
       (user-error "wlf-ng: unknown saved layout `%s'" name))
-    (wlf-ng--clear-to-main-window (selected-frame))
-    (window-state-put state (frame-root-window (selected-frame)) 'safe)
+    (wlf-ng-detach-current fr)
+    (wlf-ng--clear-to-main-window fr)
+    (window-state-put state (frame-root-window fr) 'safe)
+    (let* ((restored-wm (wlf-ng-current-wm fr))
+           (new-wm (and restored-wm (wlf-ng--clone-wm-for-frame restored-wm fr))))
+      (dolist (win (window-list fr 'no-minibuf))
+        (when (window-parameter win 'wlf-ng-wm-id)
+          (set-window-parameter win 'wlf-ng-wm-id
+                                (and new-wm (wlf-ng-wm-id new-wm))))))
     (message "wlf-ng: loaded layout `%s'" name)
     t))
 
