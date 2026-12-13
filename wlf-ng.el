@@ -123,6 +123,21 @@
 
 (defvar wlf-ng--saved-layouts (make-hash-table :test 'equal)
   "Map saved layout name string to a `window-state-get' snapshot.")
+
+(defvar wlf-ng--layouts-loaded-p nil
+  "Non-nil once persisted layouts from `wlf-ng-layout-file' have been merged.")
+
+(defun wlf-ng--ensure-saved-layouts-loaded ()
+  "Merge persisted layouts from `wlf-ng-layout-file' into `wlf-ng--saved-layouts'."
+  (unless wlf-ng--layouts-loaded-p
+    (setq wlf-ng--layouts-loaded-p t)
+    (when (file-exists-p wlf-ng-layout-file)
+      (ignore-errors
+        (with-temp-buffer
+          (insert-file-contents wlf-ng-layout-file)
+          (dolist (cell (read (current-buffer)))
+            (unless (gethash (car cell) wlf-ng--saved-layouts)
+              (puthash (car cell) (cdr cell) wlf-ng--saved-layouts))))))))
 (defvar wlf-ng--apps (make-hash-table :test 'eq)
   "Registry of defined `wlf-ng-app' workspaces keyed by symbol.")
 
@@ -700,14 +715,11 @@ When PERSIST is non-nil, also write saved layouts to `wlf-ng-layout-file'."
 Re-stamps restored windows with a fresh `wlf-ng-wm-id' so loading into
 another tab never aliases or mutates the original tab's WM."
   (interactive
-   (list (completing-read "Load layout: "
-                          (hash-table-keys wlf-ng--saved-layouts) nil t)))
-  (when (and (= (hash-table-count wlf-ng--saved-layouts) 0)
-             (file-exists-p wlf-ng-layout-file))
-    (with-temp-buffer
-      (insert-file-contents wlf-ng-layout-file)
-      (dolist (cell (read (current-buffer)))
-        (puthash (car cell) (cdr cell) wlf-ng--saved-layouts))))
+   (progn
+     (wlf-ng--ensure-saved-layouts-loaded)
+     (list (completing-read "Load layout: "
+                            (hash-table-keys wlf-ng--saved-layouts) nil t))))
+  (wlf-ng--ensure-saved-layouts-loaded)
   (let ((state (gethash name wlf-ng--saved-layouts))
         (fr (selected-frame)))
     (unless state
