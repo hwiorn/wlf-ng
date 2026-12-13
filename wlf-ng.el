@@ -50,10 +50,11 @@
 (require 'cl-lib)
 (require 'subr-x)
 
-;; Preserve `wlf-ng-slot' and `wlf-ng-wm-id' window parameters across
-;; `window-state-get/put' and `tab-bar' workspace switches.
+;; Preserve `wlf-ng-slot', `wlf-ng-wm-id', and `wlf-ng-locked' window parameters
+;; across `window-state-get/put' and `tab-bar' workspace switches.
 (add-to-list 'window-persistent-parameters '(wlf-ng-slot . writable))
 (add-to-list 'window-persistent-parameters '(wlf-ng-wm-id . writable))
+(add-to-list 'window-persistent-parameters '(wlf-ng-locked . writable))
 
 (defgroup wlf-ng nil
   "Modern declarative window-layout engine."
@@ -114,6 +115,14 @@
 
 (add-hook 'delete-frame-functions #'wlf-ng--cleanup-deleted-frame)
 
+(defcustom wlf-ng-layout-file
+  (expand-file-name "wlf-ng-layouts.eld" user-emacs-directory)
+  "Optional file used to persist saved `wlf-ng' layouts."
+  :type 'file
+  :group 'wlf-ng)
+
+(defvar wlf-ng--saved-layouts (make-hash-table :test 'equal)
+  "Map saved layout name string to a `window-state-get' snapshot.")
 (defvar wlf-ng--apps (make-hash-table :test 'eq)
   "Registry of defined `wlf-ng-app' workspaces keyed by symbol.")
 
@@ -547,19 +556,47 @@ Uses `window-state-get' / `window-state-put' for lossless restore."
 
 ;;; `display-buffer-alist' Slot Routing
 
+(defun wlf-ng--matcher-p (matcher buf)
+  "Return non-nil if BUF matches MATCHER.
+MATCHER may be a regexp string, a list of major-mode symbols, or a plist
+with `:regexp' and/or `:modes'."
+  (let* ((buf-obj (if (bufferp buf) buf (get-buffer buf)))
+         (name (if (bufferp buf) (buffer-name buf) buf)))
+    (cond
+     ((stringp matcher)
+      (and (stringp name) (string-match-p matcher name)))
+     ((and (listp matcher) (keywordp (car matcher)))
+      (let ((re (plist-get matcher :regexp))
+            (modes (plist-get matcher :modes)))
+        (or (and re (stringp name) (string-match-p re name))
+            (and modes (buffer-live-p buf-obj)
+                 (with-current-buffer buf-obj
+                   (apply #'derived-mode-p modes))))))
+     ((listp matcher)
+      (and (buffer-live-p buf-obj)
+           (with-current-buffer buf-obj
+             (apply #'derived-mode-p matcher))))
+     ((functionp matcher)
+      (funcall matcher buf))
+     (t nil))))
+
 ;;;###autoload
-(defun wlf-ng-make-display-rule (regexp slot)
-  "Build a `display-buffer-alist' entry routing REGEXP to SLOT.
-Uses a predicate condition so Emacs falls through cleanly to later
-`display-buffer-alist' rules on tabs where no active layout defines SLOT."
-  (list (lambda (buf _action)
-          (let ((name (if (bufferp buf) (buffer-name buf) buf)))
-            (and (stringp name)
-                 (string-match-p regexp name)
-                 (when-let* ((wm (wlf-ng-current-wm)))
-                   (wlf-ng-slot-defined-p wm slot)))))
-        '(wlf-ng-display-buffer-in-slot)
-        (cons 'wlf-ng-slot slot)))
+(defun wlf-ng-make-display-rule (matcher slot &optional noselect)
+  "Build a `display-buffer-alist' entry routing MATCHER to SLOT.
+MATCHER may be a regexp string, a list of major-mode symbols, or a plist
+`(:regexp RE :modes MODES)'.  When NOSELECT is non-nil, displaying the
+buffer avoids stealing focus from the current window.
+Uses a predicate condition so Emacs falls through cleanly on tabs where
+no active layout defines SLOT."
+  (append
+   (list (lambda (buf _action)
+           (and (wlf-ng--matcher-p matcher buf)
+                (when-let* ((wm (wlf-ng-current-wm)))
+                  (wlf-ng-slot-defined-p wm slot))))
+         '(wlf-ng-display-buffer-in-slot)
+         (cons 'wlf-ng-slot slot))
+   (when noselect
+     '((wlf-ng-noselect . t)))))
 
 ;;;###autoload
 (defun wlf-ng-display-buffer-in-slot (buffer alist)
@@ -569,12 +606,72 @@ Returns nil if no active layout exists or SLOT is not defined in it."
   (when-let* ((slot (alist-get 'wlf-ng-slot alist))
               (wm (wlf-ng-current-wm))
               ((wlf-ng-slot-defined-p wm slot)))
-    (unless (wlf-ng-slot-live-p wm slot)
-      (wlf-ng-show wm slot))
-    (when-let* ((win (wlf-ng-get-window wm slot)))
-      (window--display-buffer buffer win 'reuse alist)
-      (puthash slot buffer (wlf-ng-wm-last-buffers wm))
-      win)))
+    (let ((orig-win (selected-window))
+          (noselect (alist-get 'wlf-ng-noselect alist)))
+      (unless (wlf-ng-slot-live-p wm slot)
+        (wlf-ng-show wm slot))
+      (when-let* ((win (wlf-ng-get-window wm slot)))
+        (let ((was-dedicated (window-dedicated-p win)))
+          (when was-dedicated (set-window-dedicated-p win nil))
+          (window--display-buffer buffer win 'reuse alist)
+          (when was-dedicated (set-window-dedicated-p win was-dedicated)))
+        (puthash slot buffer (wlf-ng-wm-last-buffers wm))
+        (when (and noselect (window-live-p orig-win))
+          (select-window orig-win))
+        win))))
+
+;;; Slot Purpose-Lock & User Layout Save/Load (`emacs-purpose' inspired)
+
+;;;###autoload
+(defun wlf-ng-toggle-slot-lock (&optional slot)
+  "Toggle purpose-lock (soft dedication) on SLOT (or current window's slot)."
+  (interactive)
+  (let* ((wm (or (wlf-ng-current-wm) (user-error "wlf-ng: no active layout")))
+         (target (or slot (window-parameter (selected-window) 'wlf-ng-slot)))
+         (win (and target (wlf-ng-get-window wm target))))
+    (unless (window-live-p win)
+      (user-error "wlf-ng: slot `%s' is not visible" target))
+    (let ((locked (not (window-parameter win 'wlf-ng-locked))))
+      (set-window-parameter win 'wlf-ng-locked locked)
+      (set-window-dedicated-p win (if locked 'soft nil))
+      (message "wlf-ng: slot `%s' %s" target (if locked "locked" "unlocked"))
+      locked)))
+
+;;;###autoload
+(defun wlf-ng-save-layout (name &optional persist)
+  "Save the current frame's window layout under NAME.
+When PERSIST is non-nil, also write saved layouts to `wlf-ng-layout-file'."
+  (interactive "sSave layout as: ")
+  (let ((state (window-state-get (frame-root-window (selected-frame)) t)))
+    (puthash name state wlf-ng--saved-layouts)
+    (when persist
+      (let ((alist nil))
+        (maphash (lambda (k v) (push (cons k v) alist)) wlf-ng--saved-layouts)
+        (make-directory (file-name-directory wlf-ng-layout-file) t)
+        (with-temp-file wlf-ng-layout-file
+          (prin1 alist (current-buffer)))))
+    (message "wlf-ng: saved layout `%s'" name)
+    name))
+
+;;;###autoload
+(defun wlf-ng-load-layout (name)
+  "Restore previously saved layout NAME into the current frame."
+  (interactive
+   (list (completing-read "Load layout: "
+                          (hash-table-keys wlf-ng--saved-layouts) nil t)))
+  (when (and (= (hash-table-count wlf-ng--saved-layouts) 0)
+             (file-exists-p wlf-ng-layout-file))
+    (with-temp-buffer
+      (insert-file-contents wlf-ng-layout-file)
+      (dolist (cell (read (current-buffer)))
+        (puthash (car cell) (cdr cell) wlf-ng--saved-layouts))))
+  (let ((state (gethash name wlf-ng--saved-layouts)))
+    (unless state
+      (user-error "wlf-ng: unknown saved layout `%s'" name))
+    (wlf-ng--clear-to-main-window (selected-frame))
+    (window-state-put state (frame-root-window (selected-frame)) 'safe)
+    (message "wlf-ng: loaded layout `%s'" name)
+    t))
 
 ;;; Dedicated `tab-bar' App Workspaces
 
