@@ -471,7 +471,15 @@ Uses `window-state-get' / `window-state-put' for lossless restore."
                 (wlf-ng-wm-maximized-slot wm) nil)
           (condition-case nil
               (window-state-put state (frame-root-window fr) 'safe)
-            (error (wlf-ng--apply wm))))
+            (error (wlf-ng--apply wm)))
+          ;; `window-state-put' silently drops windows whose buffer was killed
+          ;; while maximized; self-heal via `wlf-ng--apply' if any visible slot
+          ;; is missing.
+          (let* ((hidden (wlf-ng-wm-hidden-slots wm))
+                 (expected (cl-remove-if (lambda (s) (memq s hidden))
+                                         (wlf-ng-slot-names wm))))
+            (unless (cl-every (lambda (s) (wlf-ng-slot-live-p wm s)) expected)
+              (wlf-ng--apply wm))))
       (wlf-ng--snapshot-live-buffers wm)
       (setf (wlf-ng-wm-saved-maximize-state wm)
             (window-state-get (frame-root-window fr) t)
