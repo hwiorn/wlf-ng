@@ -1,8 +1,8 @@
 ;;; wlf-ng.el --- Modern declarative window-layout engine for Emacs -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2026 hwiorn
+;; Copyright (C) 2026 Tim Lee <hwiorn@gmail.com>
 
-;; Author: hwiorn
+;; Author: Tim Lee <hwiorn@gmail.com>
 ;; Version: 0.1.0
 ;; Package-Requires: ((emacs "29.1"))
 ;; Keywords: frames, windows, layout, convenience
