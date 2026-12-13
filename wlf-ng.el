@@ -85,11 +85,33 @@
   on-open
   on-quit)
 
-(defvar wlf-ng--wm-registry (make-hash-table :test 'eql)
-  "Map unique integer WM ID to its `wlf-ng-wm' instance.")
+(defvar wlf-ng--wm-registry (make-hash-table :test 'equal)
+  "Map session-unique WM ID string to its `wlf-ng-wm' instance.")
 
 (defvar wlf-ng--next-wm-id 0
   "Monotonic counter for generating unique `wlf-ng-wm' IDs.")
+
+(defun wlf-ng--make-wm-id ()
+  "Generate a session-unique WM ID that never collides across `desktop' restores."
+  (setq wlf-ng--next-wm-id (1+ wlf-ng--next-wm-id))
+  (format "%d-%d" (emacs-pid) wlf-ng--next-wm-id))
+
+(defun wlf-ng--live-frame (wm)
+  "Return a live frame for WM, falling back to `selected-frame'."
+  (let ((fr (and wm (wlf-ng-wm-frame wm))))
+    (if (frame-live-p fr) fr (selected-frame))))
+
+(defun wlf-ng--cleanup-deleted-frame (frame)
+  "Remove WM entries owned by deleted FRAME from `wlf-ng--wm-registry'."
+  (let (dead-ids)
+    (maphash (lambda (id wm)
+               (when (eq (wlf-ng-wm-frame wm) frame)
+                 (push id dead-ids)))
+             wlf-ng--wm-registry)
+    (dolist (id dead-ids)
+      (remhash id wlf-ng--wm-registry))))
+
+(add-hook 'delete-frame-functions #'wlf-ng--cleanup-deleted-frame)
 
 (defvar wlf-ng--apps (make-hash-table :test 'eq)
   "Registry of defined `wlf-ng-app' workspaces keyed by symbol.")
@@ -273,9 +295,24 @@ Returns nil if the entire subtree is hidden."
 
 (defun wlf-ng--snapshot-live-buffers (wm)
   "Record live buffers currently displayed in WM's tagged windows."
-  (dolist (win (window-list (wlf-ng-wm-frame wm) 'no-minibuf))
+  (dolist (win (window-list (wlf-ng--live-frame wm) 'no-minibuf))
     (when-let* ((slot (window-parameter win 'wlf-ng-slot)))
       (puthash slot (window-buffer win) (wlf-ng-wm-last-buffers wm)))))
+
+(defun wlf-ng--clear-to-main-window (&optional frame)
+  "Safely reduce FRAME to a single non-side window without side-window errors."
+  (let* ((fr (or frame (selected-frame)))
+         (main (or (window-main-window fr) (selected-window))))
+    (when (and (window-live-p main)
+               (window-parameter (selected-window) 'window-side))
+      (select-window main))
+    ;; Delete any side windows first so `delete-other-windows' never fails.
+    (dolist (win (window-list fr 'no-minibuf))
+      (when (and (window-live-p win)
+                 (window-parameter win 'window-side)
+                 (> (length (window-list fr 'no-minibuf)) 1))
+        (delete-window win)))
+    (delete-other-windows)))
 
 (defun wlf-ng--apply (wm)
   "Rebuild window tree for WM in its frame, honoring hidden slots."
@@ -283,7 +320,8 @@ Returns nil if the entire subtree is hidden."
                                        (wlf-ng-wm-hidden-slots wm))))
     (unless pruned
       (error "wlf-ng: cannot apply layout with all slots hidden"))
-    (delete-other-windows)
+    (setf (wlf-ng-wm-frame wm) (wlf-ng--live-frame wm))
+    (wlf-ng--clear-to-main-window (wlf-ng-wm-frame wm))
     (wlf-ng--build-node wm pruned (selected-window))
     (when-let* ((main-win (wlf-ng-get-window wm 'main)))
       (select-window main-win))
@@ -297,7 +335,7 @@ Returns nil if the entire subtree is hidden."
 Returns a `wlf-ng-wm' instance registered for the current tab or frame."
   (let* ((slots (wlf-ng--normalize-slots slot-specs))
          (hidden nil)
-         (id (setq wlf-ng--next-wm-id (1+ wlf-ng--next-wm-id)))
+         (id (wlf-ng--make-wm-id))
          (wm (wlf-ng-wm--create
               :id id
               :recipe recipe
@@ -318,7 +356,7 @@ Returns a `wlf-ng-wm' instance registered for the current tab or frame."
 
 (defun wlf-ng-get-window (wm slot)
   "Return the live window tagged with SLOT in WM's frame, or nil."
-  (let ((fr (or (and wm (wlf-ng-wm-frame wm)) (selected-frame))))
+  (let ((fr (wlf-ng--live-frame wm)))
     (cl-find-if (lambda (win)
                   (eq (window-parameter win 'wlf-ng-slot) slot))
                 (window-list fr 'no-minibuf))))
@@ -342,7 +380,12 @@ If SELECT is non-nil, also select that window.  Shows SLOT first if hidden."
     (unless (wlf-ng-slot-live-p wm slot)
       (wlf-ng-show wm slot))
     (when-let* ((win (wlf-ng-get-window wm slot)))
-      (set-window-buffer win buf)
+      (let ((was-dedicated (window-dedicated-p win)))
+        (when was-dedicated
+          (set-window-dedicated-p win nil))
+        (set-window-buffer win buf)
+        (when was-dedicated
+          (set-window-dedicated-p win was-dedicated)))
       (puthash slot buf (wlf-ng-wm-last-buffers wm))
       (when select
         (select-window win))
@@ -356,12 +399,14 @@ If SELECT is non-nil, also select that window.  Shows SLOT first if hidden."
     (select-window win)))
 
 (defun wlf-ng-hide (wm slot)
-  "Hide SLOT in WM while preserving its last buffer."
-  (wlf-ng--snapshot-live-buffers wm)
-  (unless (memq slot (wlf-ng-wm-hidden-slots wm))
-    (push slot (wlf-ng-wm-hidden-slots wm)))
-  (when-let* ((win (wlf-ng-get-window wm slot)))
-    (when (> (length (window-list (wlf-ng-wm-frame wm) 'no-minibuf)) 1)
+  "Hide SLOT in WM while preserving its last buffer.
+Refuses to hide the last remaining window so layout state stays consistent."
+  (let ((wins (window-list (wlf-ng--live-frame wm) 'no-minibuf))
+        (win (wlf-ng-get-window wm slot)))
+    (when (and win (> (length wins) 1))
+      (wlf-ng--snapshot-live-buffers wm)
+      (unless (memq slot (wlf-ng-wm-hidden-slots wm))
+        (push slot (wlf-ng-wm-hidden-slots wm)))
       (delete-window win)))
   wm)
 
@@ -381,25 +426,72 @@ If SELECT is non-nil, also select that window.  Shows SLOT first if hidden."
 (defun wlf-ng-toggle-maximize (wm &optional slot)
   "Toggle maximizing SLOT (or current window's slot) in WM.
 Uses `window-state-get' / `window-state-put' for lossless restore."
-  (let ((target (or slot (window-parameter (selected-window) 'wlf-ng-slot))))
+  (let ((target (or slot (window-parameter (selected-window) 'wlf-ng-slot)))
+        (fr (wlf-ng--live-frame wm)))
     (if (wlf-ng-wm-saved-maximize-state wm)
         (let ((state (wlf-ng-wm-saved-maximize-state wm)))
           (setf (wlf-ng-wm-saved-maximize-state wm) nil
                 (wlf-ng-wm-maximized-slot wm) nil)
           (condition-case nil
-              (window-state-put state (frame-root-window (wlf-ng-wm-frame wm)) 'safe)
+              (window-state-put state (frame-root-window fr) 'safe)
             (error (wlf-ng--apply wm))))
       (wlf-ng--snapshot-live-buffers wm)
       (setf (wlf-ng-wm-saved-maximize-state wm)
-            (window-state-get (frame-root-window (wlf-ng-wm-frame wm)) t)
+            (window-state-get (frame-root-window fr) t)
             (wlf-ng-wm-maximized-slot wm) target)
       (when-let* ((win (and target (wlf-ng-get-window wm target))))
         (select-window win))
-      (delete-other-windows)
+      (wlf-ng--clear-to-main-window fr)
       (when target
         (set-window-parameter (selected-window) 'wlf-ng-slot target))
       (set-window-parameter (selected-window) 'wlf-ng-wm-id (wlf-ng-wm-id wm))))
   wm)
+
+(defun wlf-ng-detach-current (&optional frame)
+  "Detach current tab/FRAME from its `wlf-ng-wm' without affecting other tabs."
+  (let* ((fr (or frame (selected-frame)))
+         (wm (wlf-ng-current-wm fr)))
+    (dolist (win (window-list fr 'no-minibuf))
+      (set-window-parameter win 'wlf-ng-slot nil)
+      (set-window-parameter win 'wlf-ng-wm-id nil))
+    (when wm
+      (remhash (wlf-ng-wm-id wm) wlf-ng--wm-registry))
+    wm))
+
+(defun wlf-ng--collect-ids-from-state (obj acc)
+  "Recursively collect `wlf-ng-wm-id' values from window-state OBJ into ACC."
+  (cond
+   ((consp obj)
+    (when (eq (car obj) 'wlf-ng-wm-id)
+      (puthash (cdr obj) t acc))
+    (wlf-ng--collect-ids-from-state (car obj) acc)
+    (wlf-ng--collect-ids-from-state (cdr obj) acc))))
+
+(defun wlf-ng-gc-dead-wms ()
+  "Remove WM entries no longer referenced by any live window or `tab-bar' tab."
+  (let ((alive (make-hash-table :test 'equal))
+        dead-ids)
+    (dolist (fr (frame-list))
+      (dolist (win (window-list fr 'no-minibuf))
+        (when-let* ((id (window-parameter win 'wlf-ng-wm-id)))
+          (puthash id t alive)))
+      (when (and (bound-and-true-p tab-bar-mode)
+                 (boundp 'tab-bar-tabs-function)
+                 (functionp tab-bar-tabs-function))
+        (dolist (tab (funcall tab-bar-tabs-function fr))
+          (wlf-ng--collect-ids-from-state (alist-get 'ws tab) alive))))
+    (maphash (lambda (id _wm)
+               (unless (gethash id alive)
+                 (push id dead-ids)))
+             wlf-ng--wm-registry)
+    (dolist (id dead-ids)
+      (remhash id wlf-ng--wm-registry))
+    dead-ids))
+
+(defun wlf-ng-active-wm-count ()
+  "Return the number of currently active `wlf-ng-wm' instances."
+  (wlf-ng-gc-dead-wms)
+  (hash-table-count wlf-ng--wm-registry))
 
 (defun wlf-ng-reset-window-sizes (wm)
   "Reset WM's window tree to the recipe's configured ratios."
