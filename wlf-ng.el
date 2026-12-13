@@ -72,6 +72,7 @@
   slots
   hidden-slots
   last-buffers
+  last-views
   saved-maximize-state
   maximized-slot
   frame)
@@ -145,24 +146,31 @@ tabs stay strictly isolated even when tabs share the same name."
   (puthash (wlf-ng-wm-id wm) wm wlf-ng--wm-registry)
   wm)
 
+(defun wlf-ng-slot-names (wm)
+  "Return ordered list of all leaf slot symbols defined in WM's recipe."
+  (let (names)
+    (cl-labels ((walk (node)
+                  (cond
+                   ((null node) nil)
+                   ((symbolp node)
+                    (unless (memq node names) (push node names)))
+                   ((and (consp node) (keywordp (car node)))
+                    (let ((s (plist-get node :name)))
+                      (when (and s (not (memq s names)))
+                        (push s names))))
+                   ((and (consp node) (memq (car node) '(| -)))
+                    (let* ((has-props (and (consp (cadr node))
+                                           (keywordp (caadr node))))
+                           (children (if has-props (cddr node) (cdr node))))
+                      (walk (nth 0 children))
+                      (walk (nth 1 children)))))))
+      (walk (wlf-ng-wm-recipe wm)))
+    (nreverse names)))
+
 (defun wlf-ng-slot-defined-p (wm slot)
   "Return non-nil if SLOT is defined in WM's slots table or recipe."
   (or (and (gethash slot (wlf-ng-wm-slots wm)) t)
-      (wlf-ng--recipe-has-slot-p (wlf-ng-wm-recipe wm) slot)))
-
-(defun wlf-ng--recipe-has-slot-p (node slot)
-  "Return non-nil if recipe NODE contains leaf SLOT."
-  (cond
-   ((null node) nil)
-   ((symbolp node) (eq node slot))
-   ((and (consp node) (keywordp (car node)))
-    (eq (plist-get node :name) slot))
-   ((and (consp node) (memq (car node) '(| -)))
-    (let* ((has-props (and (consp (cadr node)) (keywordp (caadr node))))
-           (children (if has-props (cddr node) (cdr node))))
-      (or (wlf-ng--recipe-has-slot-p (nth 0 children) slot)
-          (wlf-ng--recipe-has-slot-p (nth 1 children) slot))))
-   (t nil)))
+      (and (memq slot (wlf-ng-slot-names wm)) t)))
 
 (defun wlf-ng--normalize-slots (slot-specs)
   "Convert SLOT-SPECS list into a hash table keyed by slot symbol."
@@ -261,7 +269,19 @@ Returns nil if the entire subtree is hidden."
       (set-window-parameter win 'wlf-ng-wm-id (wlf-ng-wm-id wm))
       (when buf
         (set-window-buffer win buf)
-        (puthash slot buf (wlf-ng-wm-last-buffers wm)))
+        (puthash slot buf (wlf-ng-wm-last-buffers wm))
+        (when-let* ((view (and (wlf-ng-wm-last-views wm)
+                               (gethash slot (wlf-ng-wm-last-views wm)))))
+          (when (eq (car view) buf)
+            (let ((pt (nth 1 view))
+                  (st (nth 2 view)))
+              (with-current-buffer buf
+                (let ((pmin (point-min))
+                      (pmax (point-max)))
+                  (when (integerp pt)
+                    (set-window-point win (max pmin (min pmax pt))))
+                  (when (integerp st)
+                    (set-window-start win (max pmin (min pmax st)) t))))))))
       (when (plist-member spec :dedicated)
         (set-window-dedicated-p win (plist-get spec :dedicated)))
       win))
@@ -294,10 +314,14 @@ Returns nil if the entire subtree is hidden."
     (error "wlf-ng: invalid recipe node %S" node))))
 
 (defun wlf-ng--snapshot-live-buffers (wm)
-  "Record live buffers currently displayed in WM's tagged windows."
+  "Record live buffers, points, and scroll starts in WM's tagged windows."
   (dolist (win (window-list (wlf-ng--live-frame wm) 'no-minibuf))
     (when-let* ((slot (window-parameter win 'wlf-ng-slot)))
-      (puthash slot (window-buffer win) (wlf-ng-wm-last-buffers wm)))))
+      (let ((buf (window-buffer win)))
+        (puthash slot buf (wlf-ng-wm-last-buffers wm))
+        (when (wlf-ng-wm-last-views wm)
+          (puthash slot (list buf (window-point win) (window-start win))
+                   (wlf-ng-wm-last-views wm)))))))
 
 (defun wlf-ng--clear-to-main-window (&optional frame)
   "Safely reduce FRAME to a single non-side window without side-window errors."
@@ -320,7 +344,9 @@ Returns nil if the entire subtree is hidden."
                                        (wlf-ng-wm-hidden-slots wm))))
     (unless pruned
       (error "wlf-ng: cannot apply layout with all slots hidden"))
-    (setf (wlf-ng-wm-frame wm) (wlf-ng--live-frame wm))
+    (setf (wlf-ng-wm-frame wm) (wlf-ng--live-frame wm)
+          (wlf-ng-wm-saved-maximize-state wm) nil
+          (wlf-ng-wm-maximized-slot wm) nil)
     (wlf-ng--clear-to-main-window (wlf-ng-wm-frame wm))
     (wlf-ng--build-node wm pruned (selected-window))
     (when-let* ((main-win (wlf-ng-get-window wm 'main)))
@@ -333,6 +359,7 @@ Returns nil if the entire subtree is hidden."
 (defun wlf-ng-layout (recipe &optional slot-specs)
   "Build and activate a declarative window layout from RECIPE and SLOT-SPECS.
 Returns a `wlf-ng-wm' instance registered for the current tab or frame."
+  (wlf-ng-detach-current (selected-frame))
   (let* ((slots (wlf-ng--normalize-slots slot-specs))
          (hidden nil)
          (id (wlf-ng--make-wm-id))
@@ -342,6 +369,7 @@ Returns a `wlf-ng-wm' instance registered for the current tab or frame."
               :slots slots
               :hidden-slots nil
               :last-buffers (make-hash-table :test 'eq)
+              :last-views (make-hash-table :test 'eq)
               :saved-maximize-state nil
               :maximized-slot nil
               :frame (selected-frame))))
@@ -600,20 +628,19 @@ ON-QUIT is called with no arguments when closing the App."
       (funcall fn))
     (let ((tab-name (wlf-ng-app-tab-name app))
           (prev (gethash name wlf-ng--app-prev-tab)))
-      (when-let* ((wm (wlf-ng-current-wm)))
-        (remhash (wlf-ng-wm-id wm) wlf-ng--wm-registry))
-      (when (and (equal (wlf-ng--current-tab-name) tab-name)
-                 (fboundp 'tab-bar-close-tab))
-        (let ((tabs (and (boundp 'tab-bar-tabs-function)
-                         (functionp tab-bar-tabs-function)
-                         (funcall tab-bar-tabs-function))))
-          (when (> (length tabs) 1)
-            (tab-bar-close-tab)
-            (when (and prev
-                       (fboundp 'tab-bar-switch-to-tab)
-                       (cl-some (lambda (tab) (equal (alist-get 'name tab) prev))
-                                (funcall tab-bar-tabs-function)))
-              (tab-bar-switch-to-tab prev))))))))
+      (when (equal (wlf-ng--current-tab-name) tab-name)
+        (wlf-ng-detach-current)
+        (when (fboundp 'tab-bar-close-tab)
+          (let ((tabs (and (boundp 'tab-bar-tabs-function)
+                           (functionp tab-bar-tabs-function)
+                           (funcall tab-bar-tabs-function))))
+            (when (> (length tabs) 1)
+              (tab-bar-close-tab)
+              (when (and prev
+                         (fboundp 'tab-bar-switch-to-tab)
+                         (cl-some (lambda (tab) (equal (alist-get 'name tab) prev))
+                                  (funcall tab-bar-tabs-function)))
+                (tab-bar-switch-to-tab prev)))))))))
 
 (provide 'wlf-ng)
 ;;; wlf-ng.el ends here
